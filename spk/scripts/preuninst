@@ -1,0 +1,3 @@
+#!/bin/sh
+# No user data is stored by the package, so there is nothing to remove.
+exit 0

@@ -1,0 +1,21 @@
+{
+  "dsm-wrapper.js": {
+    "SYNO.SDS.SimpleTextEditor.AppInstance": {
+      "type": "app",
+      "title": "TextEditor",
+      "desc": "Open, edit and save text files on your NAS",
+      "icon": "images/icon_{0}.png",
+      "appWindow": "SYNO.SDS.SimpleTextEditor.AppWindow",
+      "allowMultiInstance": false,
+      "allUsers": true,
+      "grantPrivilege": "all",
+      "advanceGrantPrivilege": true,
+      "depend": ["SYNO.SDS.SimpleTextEditor.AppWindow"]
+    },
+    "SYNO.SDS.SimpleTextEditor.AppWindow": {
+      "type": "lib",
+      "title": "TextEditor",
+      "icon": "images/icon_{0}.png"
+    }
+  }
+}

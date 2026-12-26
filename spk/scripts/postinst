@@ -1,0 +1,3 @@
+#!/bin/sh
+# The application is a static DSM desktop UI; no service needs to be started.
+exit 0

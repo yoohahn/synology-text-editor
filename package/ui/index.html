@@ -1,0 +1,149 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'">
+  <title>TextEditor</title>
+  <link rel="icon" type="image/png" href="images/icon_32.png">
+  <script src="js/theme-init.js"></script>
+  <link rel="stylesheet" href="css/style.css">
+</head>
+<body>
+  <div id="app-shell" class="app-shell">
+    <div class="workspace">
+      <aside class="browser-pane" aria-label="Files">
+        <div class="pane-toolbar">
+          <button id="browser-up" class="icon-btn" type="button" title="Up one folder" aria-label="Up one folder" disabled>
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 19V5M6 11l6-6 6 6"/></svg>
+          </button>
+          <button id="browser-refresh" class="icon-btn" type="button" title="Refresh folder" aria-label="Refresh folder">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 11a8 8 0 1 0-2.3 6.1"/><path d="M20 5v6h-6"/></svg>
+          </button>
+          <div class="filter-box">
+            <label class="sr-only" for="browser-filter">Filter files in this folder</label>
+            <input id="browser-filter" type="search" placeholder="Filter…" spellcheck="false" autocomplete="off">
+          </div>
+        </div>
+        <nav id="breadcrumbs" class="breadcrumbs" aria-label="Breadcrumb"></nav>
+        <div class="file-list-wrap">
+          <div id="browser-loading" class="browser-state browser-loading" hidden><span class="spinner"></span><span>Loading…</span></div>
+          <div id="browser-error" class="browser-state browser-error" role="alert" hidden></div>
+          <div id="browser-empty" class="browser-state" hidden></div>
+          <ul id="file-list" class="file-list" role="list" hidden></ul>
+        </div>
+        <div class="browser-footer">
+          <span id="browser-count"></span>
+          <div class="browser-footer-right">
+            <select id="theme-select" class="theme-select" aria-label="Appearance" title="Appearance">
+              <option value="auto">Auto</option>
+              <option value="light">Light</option>
+              <option value="dark">Dark</option>
+            </select>
+            <div id="connection-status" class="connection-status" data-state="connecting" role="status">
+              <span class="status-dot" aria-hidden="true"></span>
+              <span id="connection-label" class="connection-label">Connecting…</span>
+            </div>
+          </div>
+        </div>
+      </aside>
+
+      <main id="editor-pane" class="editor-pane" aria-label="Editor">
+        <div id="editor-empty" class="editor-empty">
+          <img src="images/icon_256.png" width="96" height="96" alt="">
+          <h1>Open a text file</h1>
+          <p>Choose a file on the left — including <code>.env</code>, dotfiles and files without an extension.</p>
+          <p class="muted">Binary files are detected and are never shown as editable text. Files of 1 MB or larger ask for confirmation before opening.</p>
+        </div>
+
+        <div id="editor-loading" class="editor-loading" hidden>
+          <span class="spinner spinner-large" aria-hidden="true"></span>
+          <span id="editor-loading-label">Opening…</span>
+        </div>
+
+        <section id="editor-doc" class="editor-doc" hidden aria-label="Open file">
+          <header class="doc-header">
+            <div class="doc-title-row">
+              <div class="doc-title">
+                <h1 id="file-name" class="doc-name"></h1>
+                <div id="file-path" class="doc-path"></div>
+              </div>
+              <div class="doc-actions">
+                <label class="profile-control" for="profile-select">
+                  <span class="profile-label">Syntax</span>
+                  <select id="profile-select" class="profile-select" aria-label="Syntax coloring profile" disabled>
+                    <option value="auto">Auto</option>
+                    <option value="text">Plain Text</option>
+                    <option value="javascript">JavaScript</option>
+                    <option value="typescript">TypeScript</option>
+                    <option value="jsx">JSX</option>
+                    <option value="tsx">TSX</option>
+                    <option value="shell">Shell</option>
+                    <option value="markdown">Markdown</option>
+                    <option value="makefile">Makefile</option>
+                  </select>
+                </label>
+                <button id="reload-button" class="btn" type="button" title="Reload this file from the NAS">Reload</button>
+                <button id="save-button" class="btn btn-primary" type="button" disabled title="Save changes (Ctrl/Cmd+S)">Save</button>
+              </div>
+            </div>
+            <div class="doc-meta">
+              <span id="file-size" class="meta-chip"></span>
+              <span id="file-modified" class="meta-chip"></span>
+              <span id="file-encoding" class="meta-chip"></span>
+              <span id="file-eol" class="meta-chip"></span>
+              <span id="file-profile" class="meta-chip" hidden></span>
+            </div>
+          </header>
+
+          <div id="binary-panel" class="binary-panel" hidden>
+            <div class="binary-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M9 8 5 12l4 4M15 8l4 4-4 4M13 6l-2 12"/></svg>
+            </div>
+            <h2>This doesn't look like a text file</h2>
+            <p id="binary-reason"></p>
+            <p class="muted">To keep the file safe, TextEditor won't display or edit it as text.</p>
+          </div>
+
+          <div id="text-panel" class="text-panel">
+            <div class="editor-surface">
+              <div id="editor-highlight" class="editor-highlight" aria-hidden="true" hidden><pre id="editor-highlight-content" class="editor-highlight-content"></pre></div>
+              <label class="sr-only" for="editor-textarea">File content</label>
+              <textarea id="editor-textarea" class="editor-textarea" spellcheck="false" wrap="off" autocomplete="off" autocapitalize="off" autocorrect="off"></textarea>
+            </div>
+          </div>
+
+          <footer class="doc-footer">
+            <span id="doc-status" class="doc-status" role="status" aria-live="polite"></span>
+            <span id="cursor-pos" class="cursor-pos"></span>
+          </footer>
+        </section>
+      </main>
+    </div>
+  </div>
+
+  <div id="modal-backdrop" class="modal-backdrop" hidden>
+    <div id="modal" class="modal" role="dialog" aria-modal="true" aria-labelledby="modal-title" aria-describedby="modal-body" tabindex="-1">
+      <h2 id="modal-title" class="modal-title"></h2>
+      <div id="modal-body" class="modal-body"></div>
+      <div id="modal-actions" class="modal-actions"></div>
+    </div>
+  </div>
+
+  <div id="session-overlay" class="session-overlay" role="alertdialog" aria-modal="true" aria-labelledby="session-title" aria-describedby="session-message" hidden>
+    <div class="session-card">
+      <img src="images/icon_64.png" width="52" height="52" alt="">
+      <h2 id="session-title">DSM session required</h2>
+      <p id="session-message"></p>
+      <div class="session-actions">
+        <button id="session-retry" class="btn btn-primary" type="button">Try again</button>
+        <a id="session-login-link" class="btn" href="/" target="_top" rel="noopener">Open DSM</a>
+      </div>
+    </div>
+  </div>
+
+  <div id="toasts" class="toasts" aria-live="polite"></div>
+
+  <script type="module" src="js/app.js"></script>
+</body>
+</html>
