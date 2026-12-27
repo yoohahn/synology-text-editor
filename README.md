@@ -58,7 +58,7 @@ Saving restores the file's original line-ending style (LF, CRLF or CR), based on
 
 ## Build the package
 
-Requirements for building: `make`, `tar`, `sed` and `shasum` or `sha256sum` (the Makefile picks whichever is available). No npm packages or Python are needed for a release build.
+Requirements for building: `make`, `tar`, `sed` and `shasum` or `sha256sum` (the Makefile picks whichever is available). No Node packages or Python are needed for a release build.
 
 ```sh
 make release
@@ -130,9 +130,9 @@ The app relies on DSM's normal permissions: a user sees the shared folders and f
 
 ## Development and testing
 
-Requirements for tests: Node.js 20 or newer (developed on Node 26). Playwright is needed only for end-to-end tests.
+Requirements for tests: Node.js 20 or newer (developed on Node 26). Playwright is needed only for end-to-end tests. Node packages are managed with [pnpm](https://pnpm.io/); the version is pinned in `package.json`.
 
-`make` installs these on first use: npm packages and Chromium for the browser tests and screenshots, and Pillow in a local `.venv/` for the icons. Nothing is installed globally except Playwright's browser cache.
+`make` installs these on first use: Node packages (with pnpm) and Chromium for the browser tests and screenshots, and Pillow in a local `.venv/` for the icons. Nothing is installed globally except Playwright's browser cache.
 
 Commands:
 

@@ -77,7 +77,7 @@ spk-test: release
 	sh tests/validate-spk.sh "$(SPK_FILE)"
 
 test-e2e: release $(NODE_STAMP)
-	npx playwright test
+	pnpm exec playwright test
 
 # Local development: serves the app with a mock File Station API and demo files.
 dev:
@@ -88,9 +88,9 @@ $(VENV_STAMP): tools/requirements.txt
 	"$(VENV)/bin/python" -m pip install --quiet --disable-pip-version-check -r tools/requirements.txt
 	@touch "$@"
 
-$(NODE_STAMP): package.json package-lock.json
-	npm ci
-	npx playwright install chromium
+$(NODE_STAMP): package.json pnpm-lock.yaml
+	pnpm install --frozen-lockfile
+	pnpm exec playwright install chromium
 	@touch "$@"
 
 icons: $(VENV_STAMP)
