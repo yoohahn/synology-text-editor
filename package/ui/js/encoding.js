@@ -11,7 +11,7 @@
  * as editable text.
  */
 
-export const SIZE_CONFIRM_THRESHOLD = 1024 * 1024; // 1 MiB
+export const SIZE_CONFIRM_THRESHOLD = 20 * 1024 * 1024; // 20 MiB
 
 const UTF8_BOM = [0xef, 0xbb, 0xbf];
 const UTF16LE_BOM = [0xff, 0xfe];
@@ -53,8 +53,7 @@ function findControlCharacter(text) {
   return -1;
 }
 
-/** Decide which line ending a text uses. Ties prefer CRLF, then LF. */
-export function detectEol(text) {
+function countEols(text) {
   let crlf = 0;
   let lf = 0;
   let cr = 0;
@@ -71,11 +70,22 @@ export function detectEol(text) {
       lf += 1;
     }
   }
+  return { crlf, lf, cr };
+}
+
+/** Decide which line ending a text uses. Ties prefer CRLF, then LF. */
+export function detectEol(text) {
+  const { crlf, lf, cr } = countEols(text);
   const max = Math.max(crlf, lf, cr);
   if (max === 0) return 'lf';
   if (crlf === max) return 'crlf';
   if (lf === max) return 'lf';
   return 'cr';
+}
+
+/** True if a text uses more than one line-ending style. */
+export function hasMixedEol(text) {
+  return Object.values(countEols(text)).filter((count) => count > 0).length > 1;
 }
 
 function binary(reason) {
@@ -97,6 +107,7 @@ function decodeWith(encoding, bytes) {
  *   encoding: 'utf-8'|'utf-16le'|'utf-16be',
  *   bom: boolean,
  *   eol: 'lf'|'crlf'|'cr',
+ *   mixedEol: boolean,
  *   text: string
  * } | {
  *   kind: 'binary',
@@ -148,7 +159,38 @@ export function analyzeBytes(input) {
     return binary('control');
   }
 
-  return { kind: 'text', encoding, bom, eol: detectEol(text), text };
+  return { kind: 'text', encoding, bom, eol: detectEol(text), mixedEol: hasMixedEol(text), text };
+}
+
+const ascii = (text) => Array.from(text, (char) => char.charCodeAt(0));
+
+const IMAGE_SIGNATURES = [
+  { type: 'image/png', label: 'PNG', at: 0, bytes: [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a] },
+  { type: 'image/jpeg', label: 'JPEG', at: 0, bytes: [0xff, 0xd8, 0xff] },
+  { type: 'image/gif', label: 'GIF', at: 0, bytes: ascii('GIF8') },
+  { type: 'image/webp', label: 'WebP', at: 8, bytes: ascii('WEBP') },
+  { type: 'image/avif', label: 'AVIF', at: 4, bytes: ascii('ftypavif') },
+  { type: 'image/avif', label: 'AVIF', at: 4, bytes: ascii('ftypavis') },
+  { type: 'image/heic', label: 'HEIC', at: 4, bytes: ascii('ftyphei') },
+  { type: 'image/heic', label: 'HEIC', at: 4, bytes: ascii('ftypmif1') },
+  { type: 'image/bmp', label: 'BMP', at: 0, bytes: ascii('BM') },
+  { type: 'image/x-icon', label: 'ICO', at: 0, bytes: [0x00, 0x00, 0x01, 0x00] },
+];
+
+/**
+ * Recognize an image from its first bytes. Only meaningful for binary files,
+ * and only a hint: whether it can be shown is up to the browser's decoder.
+ * @param {Uint8Array} data
+ * @returns {{type: string, label: string}|null}
+ */
+export function detectImage(data) {
+  const match = IMAGE_SIGNATURES.find(({ at, bytes }) => startsWithBytes(data.subarray(at), bytes));
+  return match ? { type: match.type, label: match.label } : null;
+}
+
+/** True if the file starts like a PDF. A PDF can be plain ASCII, so check this before text. */
+export function isPdf(data) {
+  return startsWithBytes(data, ascii('%PDF-'));
 }
 
 function encodeUtf16(text, littleEndian) {

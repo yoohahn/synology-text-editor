@@ -2,46 +2,19 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import {
-  normalizePath,
   dirname,
   basename,
   joinPath,
   breadcrumbs,
   isRootPath,
-  isShareRoot,
-  PathError,
+  fileNameProblem,
 } from '../../package/ui/js/paths.js';
-
-test('normalizePath accepts full paths, relative input and redundant slashes', () => {
-  assert.equal(normalizePath('/home/projects/.env'), '/home/projects/.env');
-  assert.equal(normalizePath('  home/projects/notes  '), '/home/projects/notes');
-  assert.equal(normalizePath('//home///my folder//my file.txt/'), '/home/my folder/my file.txt');
-  assert.equal(normalizePath('/'), '/');
-  assert.equal(normalizePath('///'), '/');
-  assert.equal(normalizePath('/home/.env'), '/home/.env');
-  assert.equal(normalizePath('/home/Dockerfile'), '/home/Dockerfile');
-  assert.equal(normalizePath('/home/.config/app/settings.json'), '/home/.config/app/settings.json');
-});
-
-test('normalizePath rejects empty paths and dot segments', () => {
-  assert.throws(() => normalizePath(''), PathError);
-  assert.throws(() => normalizePath('   '), PathError);
-  assert.throws(() => normalizePath('/home/../etc/passwd'), PathError);
-  assert.throws(() => normalizePath('/home/./file'), PathError);
-  assert.throws(() => normalizePath('/home/..'), PathError);
-  // Dots inside a file name are fine.
-  assert.equal(normalizePath('/home/..env'), '/home/..env');
-});
 
 test('root helpers', () => {
   assert.equal(isRootPath(null), true);
   assert.equal(isRootPath(''), true);
   assert.equal(isRootPath('/'), true);
   assert.equal(isRootPath('/home'), false);
-  assert.equal(isShareRoot('/home'), true);
-  assert.equal(isShareRoot('/home/projects'), false);
-  assert.equal(isShareRoot('/'), false);
-  assert.equal(isShareRoot(null), false);
 });
 
 test('dirname and basename', () => {
@@ -81,4 +54,13 @@ test('breadcrumbs builds cumulative paths', () => {
     { name: 'my folder', path: '/home/my folder' },
     { name: 'with space.txt', path: '/home/my folder/with space.txt' },
   ]);
+});
+
+test('fileNameProblem accepts ordinary names and explains unusable ones', () => {
+  for (const name of ['notes.txt', '.env', '..env', 'Makefile', 'my file.txt', 'å,b.txt']) {
+    assert.equal(fileNameProblem(name), null, name);
+  }
+  for (const name of ['', '.', '..', 'a/b', 'a\nb', 'é'.repeat(128)]) {
+    assert.equal(typeof fileNameProblem(name), 'string', JSON.stringify(name));
+  }
 });

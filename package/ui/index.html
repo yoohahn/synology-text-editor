@@ -3,11 +3,11 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' data: blob:; style-src 'self'; script-src 'self'; connect-src 'self' blob:; frame-src blob:; base-uri 'none'; form-action 'none'">
   <title>TextEditor</title>
   <link rel="icon" type="image/png" href="images/icon_32.png">
-  <script src="js/theme-init.js"></script>
-  <link rel="stylesheet" href="css/style.css">
+  <script src="js/theme-init.js?v=@VERSION@"></script>
+  <link rel="stylesheet" href="css/style.css?v=@VERSION@">
 </head>
 <body>
   <div id="app-shell" class="app-shell">
@@ -26,7 +26,7 @@
           </div>
         </div>
         <nav id="breadcrumbs" class="breadcrumbs" aria-label="Breadcrumb"></nav>
-        <div class="file-list-wrap">
+        <div id="file-list-wrap" class="file-list-wrap">
           <div id="browser-loading" class="browser-state browser-loading" hidden><span class="spinner"></span><span>Loading…</span></div>
           <div id="browser-error" class="browser-state browser-error" role="alert" hidden></div>
           <div id="browser-empty" class="browser-state" hidden></div>
@@ -53,7 +53,7 @@
           <img src="images/icon_256.png" width="96" height="96" alt="">
           <h1>Open a text file</h1>
           <p>Choose a file on the left — including <code>.env</code>, dotfiles and files without an extension.</p>
-          <p class="muted">Binary files are detected and are never shown as editable text. Files of 1 MB or larger ask for confirmation before opening.</p>
+          <p class="muted">Images and PDF files are shown as a preview. Other binary files are detected and are never shown as editable text. Files of 20 MB or larger ask for confirmation before opening.</p>
         </div>
 
         <div id="editor-loading" class="editor-loading" hidden>
@@ -83,6 +83,7 @@
                     <option value="makefile">Makefile</option>
                   </select>
                 </label>
+                <button id="download-button" class="btn" type="button" title="Download this file to your computer">Download</button>
                 <button id="reload-button" class="btn" type="button" title="Reload this file from the NAS">Reload</button>
                 <button id="save-button" class="btn btn-primary" type="button" disabled title="Save changes (Ctrl/Cmd+S)">Save</button>
               </div>
@@ -105,11 +106,18 @@
             <p class="muted">To keep the file safe, TextEditor won't display or edit it as text.</p>
           </div>
 
+          <div id="image-panel" class="image-panel" hidden>
+            <img id="image-view" class="image-view" alt="">
+          </div>
+
+          <div id="pdf-panel" class="pdf-panel" hidden></div>
+
           <div id="text-panel" class="text-panel">
             <div class="editor-surface">
               <div id="editor-highlight" class="editor-highlight" aria-hidden="true" hidden><pre id="editor-highlight-content" class="editor-highlight-content"></pre></div>
               <label class="sr-only" for="editor-textarea">File content</label>
-              <textarea id="editor-textarea" class="editor-textarea" spellcheck="false" wrap="off" autocomplete="off" autocapitalize="off" autocorrect="off"></textarea>
+              <p id="editor-tab-hint" class="sr-only">Tab inserts a tab. Press Escape, then Tab, to leave the editor.</p>
+              <textarea id="editor-textarea" aria-describedby="editor-tab-hint" class="editor-textarea" spellcheck="false" wrap="off" autocomplete="off" autocapitalize="off" autocorrect="off"></textarea>
             </div>
           </div>
 
@@ -121,6 +129,8 @@
       </main>
     </div>
   </div>
+
+  <div id="context-menu" class="context-menu" role="menu" aria-label="File actions" tabindex="-1" hidden></div>
 
   <div id="modal-backdrop" class="modal-backdrop" hidden>
     <div id="modal" class="modal" role="dialog" aria-modal="true" aria-labelledby="modal-title" aria-describedby="modal-body" tabindex="-1">
@@ -144,6 +154,6 @@
 
   <div id="toasts" class="toasts" aria-live="polite"></div>
 
-  <script type="module" src="js/app.js"></script>
+  <script type="module" src="js/app.js?v=@VERSION@"></script>
 </body>
 </html>

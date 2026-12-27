@@ -1,5 +1,5 @@
 import { test, expect } from './fixtures.js';
-import { openPath, expectDoc, externalWrite } from './helpers.js';
+import { openPath, expectDoc, externalWrite, setSessionValid } from './helpers.js';
 
 /** Open the mock DSM desktop, which boots the real ui/config + dsm-wrapper.js in a mock AppWindow. */
 async function launchNativeWindow(page, mock) {
@@ -179,4 +179,27 @@ test('"Save & close" keeps the native window open if the save conflict is cancel
   await expect(page.locator('#mock-window')).toHaveCount(0);
   expect(mock.state.fs.get('/home/notes.txt').content.toString('utf8')).toBe(serverEdit);
   expect(mock.state.log.filter((entry) => entry.api === 'SYNO.FileStation.Upload')).toHaveLength(0);
+});
+
+test('a dirty window can be closed after the DSM session expired', async ({ page, mock }) => {
+  const frame = await launchNativeWindow(page, mock);
+  await openPath(frame, '/home/notes.txt');
+  await expectDoc(frame, 'notes.txt');
+  await frame.locator('#editor-textarea').fill('Edited before the session expired\n');
+  await setSessionValid(mock, false);
+  await frame.locator('#save-button').click();
+  await expect(frame.locator('#session-overlay')).toBeVisible();
+
+  // Cancel returns to the session overlay, with the edits kept.
+  await page.locator('#mock-window-close').click();
+  await expect(frame.locator('#modal-action-cancel')).toBeFocused();
+  await expect(frame.locator('#modal-action-save')).toHaveCount(0);
+  await frame.locator('#modal-action-cancel').click();
+  await expect(frame.locator('#session-overlay')).toBeVisible();
+  await expect(frame.locator('#session-retry')).toBeFocused();
+  await expect(frame.locator('#editor-textarea')).toHaveValue('Edited before the session expired\n');
+
+  await page.locator('#mock-window-close').click();
+  await frame.locator('#modal-action-discard').click();
+  await expect(page.locator('#mock-window')).toHaveCount(0);
 });

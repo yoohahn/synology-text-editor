@@ -1,31 +1,35 @@
+// `make release` fills in @VERSION@, so an upgrade never runs cached old files.
 import {
   FileStationClient,
   DsmApiError,
   DsmSessionError,
   DsmConnectionError,
-} from './api.js';
+} from './api.js?v=@VERSION@';
 import {
   analyzeBytes,
+  detectImage,
+  isPdf,
   encodeText,
   formatBytes,
   encodingLabel,
   eolLabel,
   SIZE_CONFIRM_THRESHOLD,
-} from './encoding.js';
+} from './encoding.js?v=@VERSION@';
 import {
   dirname,
   basename,
   breadcrumbs,
   isRootPath,
-  PathError,
-} from './paths.js';
+  joinPath,
+  fileNameProblem,
+} from './paths.js?v=@VERSION@';
 import {
   detectProfile,
   highlight,
   isProfileId,
   profileLabel,
   MAX_HIGHLIGHT_LENGTH,
-} from './syntax.js';
+} from './syntax.js?v=@VERSION@';
 
 const ICON_FOLDER =
   '<svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M3 6.2A2.2 2.2 0 0 1 5.2 4h4.1c.6 0 1.2.25 1.65.7L12.2 6h6.6A2.2 2.2 0 0 1 21 8.2v9.6a2.2 2.2 0 0 1-2.2 2.2H5.2A2.2 2.2 0 0 1 3 17.8V6.2Z"/></svg>';
@@ -46,7 +50,9 @@ const els = {
   browserLoading: $('browser-loading'),
   browserError: $('browser-error'),
   browserEmpty: $('browser-empty'),
+  fileListWrap: $('file-list-wrap'),
   fileList: $('file-list'),
+  contextMenu: $('context-menu'),
   browserCount: $('browser-count'),
   editorEmpty: $('editor-empty'),
   editorLoading: $('editor-loading'),
@@ -54,6 +60,7 @@ const els = {
   editorDoc: $('editor-doc'),
   fileName: $('file-name'),
   filePath: $('file-path'),
+  downloadButton: $('download-button'),
   reloadButton: $('reload-button'),
   saveButton: $('save-button'),
   fileSize: $('file-size'),
@@ -64,6 +71,9 @@ const els = {
   profileSelect: $('profile-select'),
   binaryPanel: $('binary-panel'),
   binaryReason: $('binary-reason'),
+  imagePanel: $('image-panel'),
+  imageView: $('image-view'),
+  pdfPanel: $('pdf-panel'),
   textPanel: $('text-panel'),
   highlight: $('editor-highlight'),
   highlightContent: $('editor-highlight-content'),
@@ -95,12 +105,15 @@ const state = {
   doc: null,
   opening: false,
   saving: false,
+  fileOp: false, // creating, renaming or deleting a file
   profileMode: 'auto',
 };
 
 let activeModal = null;
 let sessionPreviousFocus = null;
 let highlightFrame = 0;
+let contextMenuFocus = null;
+let tabMovesFocus = false;
 
 const HOST_MESSAGE_PREFIX = 'simpletexteditor:';
 let lastHostState = '';
@@ -117,6 +130,10 @@ function numOrNull(value) {
   return Number.isFinite(number) ? number : null;
 }
 
+function isBusy() {
+  return state.opening || state.saving || state.fileOp;
+}
+
 function isConnectionError(error) {
   return error instanceof DsmConnectionError;
 }
@@ -125,7 +142,6 @@ function friendlyError(error) {
   if (error instanceof DsmApiError) {
     return error.code > 0 ? `${error.message} (error ${error.code})` : error.message;
   }
-  if (error instanceof PathError) return error.message;
   if (error instanceof DsmSessionError || error instanceof DsmConnectionError) return error.message;
   return error && typeof error.message === 'string' && error.message ? error.message : 'Something went wrong.';
 }
@@ -236,9 +252,10 @@ function initTheme() {
 
 function hideSessionOverlay() {
   els.sessionOverlay.hidden = true;
-  els.shell.inert = false;
+  els.shell.inert = Boolean(activeModal);
   const target = sessionPreviousFocus;
   sessionPreviousFocus = null;
+  if (activeModal) return;
   if (target && target.isConnected && !target.disabled) {
     try {
       target.focus();
@@ -249,6 +266,7 @@ function hideSessionOverlay() {
 }
 
 function showSessionOverlay(message, { title = 'DSM session required' } = {}) {
+  closeContextMenu();
   if (activeModal) closeModal(activeModal.dismissValue);
   if (els.sessionOverlay.hidden) {
     sessionPreviousFocus =
@@ -319,9 +337,13 @@ function closeModal(value) {
   els.modalActions.replaceChildren();
   // Keep the page behind a modal out of the tab order and accessibility tree.
   els.shell.inert = !els.sessionOverlay.hidden;
-  if (modal.previousFocus && modal.previousFocus.isConnected) {
+  els.sessionOverlay.inert = false;
+  // Clicking the DSM window frame clears the focus in this iframe, so there may
+  // be nothing useful to restore while the session overlay is up.
+  const target = els.sessionOverlay.hidden ? modal.previousFocus : els.sessionRetry;
+  if (target && target.isConnected) {
     try {
-      modal.previousFocus.focus();
+      target.focus();
     } catch {
       /* ignore focus failures */
     }
@@ -332,9 +354,12 @@ function closeModal(value) {
 /**
  * Show an in-page modal dialog and resolve with the chosen action's value.
  * Body paragraphs are created with textContent, so file names and API
- * messages are never interpreted as HTML.
+ * messages are never interpreted as HTML. An action's value may be a function;
+ * returning undefined from it keeps the dialog open (e.g. invalid input).
+ * initialFocus is an action id or an element in the body.
  */
 function showModal({ title, body = [], actions = [], initialFocus = null, dismissValue = null }) {
+  closeContextMenu();
   if (activeModal) closeModal(activeModal.dismissValue);
 
   els.modalTitle.textContent = title;
@@ -360,7 +385,10 @@ function showModal({ title, body = [], actions = [], initialFocus = null, dismis
       (action.variant === 'primary' ? ' btn-primary' : action.variant === 'danger' ? ' btn-danger' : '');
     button.id = `modal-action-${action.id}`;
     button.textContent = action.label;
-    button.addEventListener('click', () => closeModal(action.value));
+    button.addEventListener('click', () => {
+      const value = typeof action.value === 'function' ? action.value() : action.value;
+      if (value !== undefined) closeModal(value);
+    });
     buttons.set(action.id, button);
     els.modalActions.append(button);
   }
@@ -409,8 +437,13 @@ function showModal({ title, body = [], actions = [], initialFocus = null, dismis
   activeModal = record;
   els.modalBackdrop.hidden = false;
   els.shell.inert = true;
+  // A dialog can open on top of the session overlay (closing a dirty window).
+  els.sessionOverlay.inert = true;
   document.addEventListener('keydown', record.keydownHandler, true);
-  const focusTarget = (initialFocus && buttons.get(initialFocus)) || buttons.values().next().value || els.modal;
+  const focusTarget =
+    (initialFocus instanceof HTMLElement ? initialFocus : buttons.get(initialFocus)) ||
+    buttons.values().next().value ||
+    els.modal;
   try {
     focusTarget.focus();
   } catch {
@@ -585,9 +618,22 @@ function renderBrowser() {
   els.fileList.hidden = false;
 }
 
+/** Mark the open file in the list without rebuilding it, so scroll and focus stay put. */
+function markOpenEntry() {
+  for (const button of els.fileList.querySelectorAll('.entry')) {
+    const open = Boolean(state.doc) && button.dataset.type === 'file' && button.dataset.path === state.doc.path;
+    button.classList.toggle('is-open', open);
+    if (open) button.setAttribute('aria-current', 'true');
+    else button.removeAttribute('aria-current');
+  }
+}
+
 async function loadDir(path, { clearFilter = true } = {}) {
   const sharesRoot = isRootPath(path);
   const requestId = ++state.listRequestId;
+  // Reloading the same folder keeps the scroll position; another folder starts at the top.
+  const samePlace = state.viewingShares === sharesRoot && (sharesRoot || state.currentDir === path);
+  const scrollTop = samePlace ? els.fileListWrap.scrollTop : 0;
   // Point the breadcrumbs and Retry/Refresh at the requested folder right
   // away, so a failed navigation retries the folder the user asked for.
   state.viewingShares = sharesRoot;
@@ -608,6 +654,7 @@ async function loadDir(path, { clearFilter = true } = {}) {
     state.entries = sharesRoot ? list.map((entry) => ({ ...entry, isdir: true })) : list;
     state.listLoading = false;
     renderBrowser();
+    els.fileListWrap.scrollTop = scrollTop;
     markConnected();
     return true;
   } catch (error) {
@@ -724,14 +771,16 @@ function updateDocControls() {
   const dirty = isDirty();
 
   els.saveButton.hidden = !textMode;
-  els.saveButton.disabled = !textMode || !dirty || state.saving || state.opening;
-  els.reloadButton.disabled = state.saving || state.opening;
+  els.saveButton.disabled = !textMode || !dirty || isBusy();
+  els.reloadButton.disabled = isBusy();
+  els.downloadButton.disabled = isBusy();
   els.profileSelect.disabled = !textMode || state.opening;
 
   let status;
   let statusClass = 'doc-status';
   if (!textMode) {
-    status = 'Binary file — cannot be edited';
+    status =
+      { image: 'Image — view only', pdf: 'PDF — view only' }[doc.kind] || 'Binary file — cannot be edited';
   } else if (state.saving) {
     status = 'Saving…';
     statusClass += ' is-saving';
@@ -767,14 +816,74 @@ function renderDocMeta() {
   if (doc.kind === 'text') {
     els.fileEncoding.textContent = encodingLabel(doc.encoding, doc.bom);
     els.fileEncoding.hidden = false;
-    els.fileEol.textContent = eolLabel(doc.eol);
+    els.fileEol.textContent = doc.mixedEol ? `Mixed → ${eolLabel(doc.eol)}` : eolLabel(doc.eol);
+    els.fileEol.title = doc.mixedEol
+      ? `This file mixes line endings. Saving converts all of them to ${eolLabel(doc.eol)}.`
+      : '';
+    els.fileEol.classList.toggle('is-warning', doc.mixedEol);
     els.fileEol.hidden = false;
   } else {
-    els.fileEncoding.textContent = 'Binary';
+    if (doc.kind === 'image') {
+      els.fileEncoding.textContent = `${doc.image.label} · ${doc.image.width} × ${doc.image.height}`;
+    } else {
+      els.fileEncoding.textContent = doc.kind === 'pdf' ? 'PDF' : 'Binary';
+    }
     els.fileEncoding.hidden = false;
     els.fileEol.hidden = true;
     els.fileEol.textContent = '';
     els.fileProfile.hidden = true;
+  }
+}
+
+/** Show an image document, or clear the previous one. */
+function renderImage(doc) {
+  const image = doc?.kind === 'image' ? doc.image : null;
+  els.imagePanel.hidden = !image;
+  if (image) {
+    els.imageView.src = image.url;
+    els.imageView.alt = doc.name;
+  } else {
+    els.imageView.removeAttribute('src');
+    els.imageView.alt = '';
+  }
+}
+
+/** Show a PDF in the browser's own viewer, or remove the previous one. */
+function renderPdf(doc) {
+  const pdf = doc?.kind === 'pdf' ? doc.pdf : null;
+  els.pdfPanel.hidden = !pdf;
+  els.pdfPanel.replaceChildren();
+  if (!pdf) return;
+  // A new frame each time: changing src would add steps to the Back button.
+  const frame = document.createElement('iframe');
+  frame.className = 'pdf-view';
+  frame.title = doc.name;
+  frame.src = pdf.url;
+  els.pdfPanel.append(frame);
+}
+
+/** Replace the open document and free the previous preview's memory. */
+function setDoc(doc) {
+  const previousUrl = state.doc?.image?.url || state.doc?.pdf?.url;
+  state.doc = doc;
+  renderImage(doc);
+  renderPdf(doc);
+  if (previousUrl) URL.revokeObjectURL(previousUrl);
+}
+
+/** Let the browser decode an image. Resolves with null if it can't. */
+async function loadImage(bytes) {
+  const detected = detectImage(bytes);
+  if (!detected) return null;
+  const url = URL.createObjectURL(new Blob([bytes], { type: detected.type }));
+  const probe = new Image();
+  probe.src = url;
+  try {
+    await probe.decode();
+    return { label: detected.label, url, width: probe.naturalWidth, height: probe.naturalHeight };
+  } catch {
+    URL.revokeObjectURL(url);
+    return null;
   }
 }
 
@@ -796,7 +905,7 @@ function renderDoc() {
     renderHighlightNow();
   } else {
     els.textPanel.hidden = true;
-    els.binaryPanel.hidden = false;
+    els.binaryPanel.hidden = doc.kind !== 'binary';
     els.binaryReason.textContent = doc.binaryMessage || 'This file is not text.';
     els.textarea.value = '';
     els.textarea.disabled = true;
@@ -809,6 +918,15 @@ function renderDoc() {
   updateDocControls();
 }
 
+function closeDoc() {
+  setDoc(null);
+  state.profileMode = 'auto';
+  els.textarea.value = '';
+  els.highlightContent.textContent = '';
+  setEditorView('empty');
+  updateDocControls();
+}
+
 function restoreEditorAfterOpening() {
   if (state.opening) return;
   if (state.doc) {
@@ -817,7 +935,7 @@ function restoreEditorAfterOpening() {
   } else {
     setEditorView('empty');
   }
-  renderBrowser();
+  markOpenEntry();
 }
 
 /* -------------------------------------------------------------- Dialogs */
@@ -827,7 +945,7 @@ function confirmLargeFile(name, size) {
     title: 'Open large file?',
     body: [
       `"${name}" is ${formatBytes(size)} (${size.toLocaleString()} bytes).`,
-      'Opening files of 1 MB or larger can take a while and use more memory. Do you want to open it anyway?',
+      `Opening files of ${formatBytes(SIZE_CONFIRM_THRESHOLD)} or larger can take a while and use more memory. Do you want to open it anyway?`,
     ],
     actions: [
       { id: 'cancel', label: 'Cancel', value: false },
@@ -838,20 +956,21 @@ function confirmLargeFile(name, size) {
   });
 }
 
-function confirmDiscardFor(newName) {
-  if (!isDirty()) return Promise.resolve(true);
+/** Resolves with 'save', 'discard' or 'cancel'. */
+function confirmLeaveDoc(newName) {
   return showModal({
-    title: 'Discard unsaved changes?',
+    title: 'Unsaved changes',
     body: [
-      `You have unsaved changes in "${state.doc.name}".`,
-      `Opening "${newName}" will discard them.`,
+      `"${state.doc.name}" has unsaved changes.`,
+      `Save them before opening "${newName}", or open it and discard them.`,
     ],
     actions: [
-      { id: 'cancel', label: 'Cancel', value: false },
-      { id: 'discard', label: 'Discard changes', variant: 'danger', value: true },
+      { id: 'cancel', label: 'Cancel', value: 'cancel' },
+      { id: 'discard', label: 'Discard changes', variant: 'danger', value: 'discard' },
+      { id: 'save', label: 'Save & open', variant: 'primary', value: 'save' },
     ],
-    initialFocus: 'cancel',
-    dismissValue: false,
+    initialFocus: 'save',
+    dismissValue: 'cancel',
   });
 }
 
@@ -864,18 +983,22 @@ async function requestHostClose() {
   // Don't stack a second dialog on top of an open conflict/save dialog.
   if (activeModal) return;
 
+  // Saving can't work without a session, so only offer it when there is one.
+  const canSave = els.sessionOverlay.hidden;
   const choice = await showModal({
     title: 'Unsaved changes',
     body: [
       `"${state.doc.name}" has unsaved changes.`,
-      'Save them before closing TextEditor, or close the window and discard them.',
+      canSave
+        ? 'Save them before closing TextEditor, or close the window and discard them.'
+        : "They can't be saved while TextEditor is disconnected from DSM. Cancel and reconnect to save them, or close the window and discard them.",
     ],
     actions: [
       { id: 'cancel', label: 'Cancel', value: 'cancel' },
       { id: 'discard', label: 'Close without saving', variant: 'danger', value: 'discard' },
-      { id: 'save', label: 'Save & close', variant: 'primary', value: 'save' },
+      ...(canSave ? [{ id: 'save', label: 'Save & close', variant: 'primary', value: 'save' }] : []),
     ],
-    initialFocus: 'save',
+    initialFocus: canSave ? 'save' : 'cancel',
     dismissValue: 'cancel',
   });
   if (choice === 'discard') {
@@ -890,9 +1013,99 @@ async function requestHostClose() {
 }
 
 function showSaveError(doc, message) {
+  return showErrorDialog("Couldn't save file", [`"${doc.name}" was not saved.`, message]);
+}
+
+function confirmNormalizeEol(doc) {
+  const label = eolLabel(doc.eol);
   return showModal({
-    title: "Couldn't save file",
-    body: [`"${doc.name}" was not saved.`, message],
+    title: 'Convert line endings?',
+    body: [
+      `"${doc.name}" mixes different line endings.`,
+      `Saving converts every line ending in the file to ${label}, including on lines you did not edit.`,
+    ],
+    actions: [
+      { id: 'cancel', label: 'Cancel', value: false },
+      { id: 'convert', label: `Save with ${label}`, variant: 'primary', value: true },
+    ],
+    initialFocus: 'cancel',
+    dismissValue: false,
+  });
+}
+
+function confirmDelete(entry) {
+  const body = [
+    `Delete "${entry.name}" from the NAS?`,
+    "It goes to the shared folder's Recycle Bin if that is turned on. Otherwise it is deleted permanently.",
+  ];
+  if (state.doc?.path === entry.path && isDirty()) {
+    body.push('This file is open and has unsaved changes. They will be lost too.');
+  }
+  return showModal({
+    title: 'Delete file?',
+    body,
+    actions: [
+      { id: 'cancel', label: 'Cancel', value: false },
+      { id: 'delete', label: 'Delete', variant: 'danger', value: true },
+    ],
+    initialFocus: 'cancel',
+    dismissValue: false,
+  });
+}
+
+/** Ask for a file name. Resolves with a usable name, or null if cancelled. */
+function promptFileName({ title, labelText, action, value = '', problem = '' }) {
+  const label = document.createElement('label');
+  label.htmlFor = 'file-name-input';
+  label.textContent = labelText;
+  const input = document.createElement('input');
+  input.id = 'file-name-input';
+  input.className = 'modal-input';
+  input.type = 'text';
+  input.autocomplete = 'off';
+  input.spellcheck = false;
+  input.value = value;
+  input.setAttribute('aria-describedby', 'file-name-error');
+  const error = document.createElement('p');
+  error.id = 'file-name-error';
+  error.className = 'modal-error';
+  error.setAttribute('role', 'alert');
+  error.textContent = problem;
+
+  const submit = () => {
+    const name = input.value.trim();
+    error.textContent = fileNameProblem(name) || '';
+    if (!error.textContent) return name;
+    input.focus();
+    return undefined;
+  };
+  input.addEventListener('keydown', (event) => {
+    if (event.key !== 'Enter' || event.isComposing) return;
+    event.preventDefault();
+    const name = submit();
+    if (name !== undefined) closeModal(name);
+  });
+
+  const result = showModal({
+    title,
+    body: [label, input, error],
+    actions: [
+      { id: 'cancel', label: 'Cancel', value: null },
+      { ...action, variant: 'primary', value: submit },
+    ],
+    initialFocus: input,
+    dismissValue: null,
+  });
+  // Select the name without its extension, so typing keeps the extension.
+  const dot = value.lastIndexOf('.');
+  input.setSelectionRange(0, dot > 0 ? dot : value.length);
+  return result;
+}
+
+function showErrorDialog(title, body) {
+  return showModal({
+    title,
+    body,
     actions: [{ id: 'ok', label: 'OK', variant: 'primary', value: true }],
     initialFocus: 'ok',
     dismissValue: true,
@@ -905,7 +1118,7 @@ async function openFile(
   path,
   { skipDirtyConfirm = false, preInfo = null, preserveProfile = false } = {},
 ) {
-  if (state.opening || state.saving) return false;
+  if (isBusy()) return false;
   const previousDocPath = state.doc ? state.doc.path : null;
   state.opening = true;
   // Reflect the pending open right away so Save/Reload cannot race with it.
@@ -932,9 +1145,20 @@ async function openFile(
 
     const name = info.name || basename(path);
 
-    if (!skipDirtyConfirm) {
-      const discard = await confirmDiscardFor(name);
-      if (!discard) return false;
+    if (!skipDirtyConfirm && isDirty()) {
+      const choice = await confirmLeaveDoc(name);
+      if (choice === 'save') {
+        // saveDoc() refuses to run while a file is being opened, so hand over
+        // the busy state to it and take it back afterwards.
+        state.opening = false;
+        const saved = await saveDoc();
+        // Stay if the save failed or was cancelled, or if more was typed meanwhile.
+        if (!saved || isDirty() || isBusy()) return false;
+        state.opening = true;
+        updateDocControls();
+      } else if (choice !== 'discard') {
+        return false;
+      }
     }
 
     const statSize = numOrNull(info.additional?.size);
@@ -961,7 +1185,8 @@ async function openFile(
       if (!confirmed) return false;
     }
 
-    const analysis = analyzeBytes(bytes);
+    const showPdf = navigator.pdfViewerEnabled === true && isPdf(bytes);
+    const analysis = showPdf ? { kind: 'pdf' } : analyzeBytes(bytes);
     const doc = {
       path,
       name,
@@ -974,12 +1199,16 @@ async function openFile(
       doc.encoding = analysis.encoding;
       doc.bom = analysis.bom;
       doc.eol = analysis.eol;
+      doc.mixedEol = analysis.mixedEol;
       // HTML textareas expose line endings as LF; remember the original EOL
       // separately so saving can restore CRLF / CR files exactly.
       doc.originalText = toLf(analysis.text);
+    } else if (analysis.kind === 'pdf') {
+      doc.pdf = { url: URL.createObjectURL(new Blob([bytes], { type: 'application/pdf' })) };
     } else {
-      doc.binaryReason = analysis.reason;
-      doc.binaryMessage = analysis.message;
+      doc.image = await loadImage(bytes);
+      if (doc.image) doc.kind = 'image';
+      else doc.binaryMessage = analysis.message;
     }
 
     // Auto-detect the syntax profile for each newly opened file. Reloading the
@@ -988,10 +1217,10 @@ async function openFile(
       state.profileMode = 'auto';
     }
 
-    state.doc = doc;
+    setDoc(doc);
     renderDoc();
     setEditorView('doc');
-    renderBrowser();
+    markOpenEntry();
     return true;
   } finally {
     state.opening = false;
@@ -1001,12 +1230,14 @@ async function openFile(
 
 async function saveDoc() {
   const doc = state.doc;
-  if (!doc || doc.kind !== 'text' || state.saving || state.opening || !isDirty()) return false;
+  if (!doc || doc.kind !== 'text' || isBusy() || !isDirty()) return false;
 
   state.saving = true;
   updateDocControls();
 
   try {
+    if (doc.mixedEol && !(await confirmNormalizeEol(doc))) return false;
+
     // 1. Check that the file on the NAS was not changed by someone else
     //    since it was opened (mtime and/or size differ).
     let current;
@@ -1090,13 +1321,21 @@ async function saveDoc() {
     } catch {
       updated = null;
     }
+    const updatedSize = numOrNull(updated?.additional?.size);
+    if (updatedSize !== null && updatedSize !== bytes.length) {
+      // Keep the edits and the old baseline, so the next save reports a conflict.
+      await showErrorDialog("Couldn't verify the save", [
+        `"${doc.name}" should be ${bytes.length.toLocaleString()} bytes after saving, but the NAS reports ${updatedSize.toLocaleString()}.`,
+        'Your changes are still in the editor. The file on the NAS may be incomplete or changed by someone else.',
+      ]);
+      return false;
+    }
     doc.originalText = text;
+    doc.mixedEol = false;
     doc.size = bytes.length;
     doc.mtime = null;
     if (updated && !updated.isdir) {
-      const updatedSize = numOrNull(updated.additional?.size);
       const updatedMtime = numOrNull(updated.additional?.time?.mtime);
-      if (updatedSize !== null) doc.size = updatedSize;
       if (updatedMtime !== null) doc.mtime = updatedMtime;
       doc.info = updated;
     }
@@ -1121,7 +1360,7 @@ async function saveDoc() {
 
 async function reloadDoc() {
   const doc = state.doc;
-  if (!doc || state.opening || state.saving) return;
+  if (!doc || isBusy()) return;
 
   if (isDirty()) {
     const confirmed = await showModal({
@@ -1140,6 +1379,25 @@ async function reloadDoc() {
   await openFile(doc.path, { skipDirtyConfirm: true, preserveProfile: true });
 }
 
+/** Let the browser save the NAS version of the open file to the computer. */
+async function downloadDoc() {
+  const doc = state.doc;
+  if (!doc || isBusy()) return;
+  try {
+    const url = await runFileOp(() => state.client.getDownloadUrl(doc.path));
+    markConnected();
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = doc.name;
+    link.click();
+    if (isDirty()) showToast('Downloading the saved version. Your unsaved changes are not included.');
+  } catch (error) {
+    if (handleSessionError(error)) return;
+    if (isConnectionError(error)) setConnection('offline', 'Offline');
+    await showErrorDialog("Couldn't download file", [`"${doc.name}" was not downloaded.`, friendlyError(error)]);
+  }
+}
+
 async function handleEntryClick(entry) {
   if (state.listLoading) return;
   if (!entry || !entry.path) return;
@@ -1149,6 +1407,277 @@ async function handleEntryClick(entry) {
   }
   if (state.doc && state.doc.path === entry.path) return;
   await openFile(entry.path);
+}
+
+/* --------------------------------------------------------- Create / Rename / Delete */
+
+/** Run a create/rename/delete/download request while Save, Reload and Open are blocked. */
+async function runFileOp(operation) {
+  state.fileOp = true;
+  updateDocControls();
+  try {
+    return await operation();
+  } finally {
+    state.fileOp = false;
+    updateDocControls();
+  }
+}
+
+/** Refresh the listing if it still shows the given folder. */
+async function refreshFolder(folder, options) {
+  if (!state.viewingShares && state.currentDir === folder) await loadDir(folder, options);
+}
+
+async function pathExists(path) {
+  try {
+    await state.client.getInfo(path);
+    return true;
+  } catch (error) {
+    if (error instanceof DsmApiError && error.code === 408) return false;
+    throw error;
+  }
+}
+
+/** Create an empty file. Returns false if the name is already taken. */
+async function createEmptyFile(folder, name) {
+  if (await pathExists(joinPath(folder, name))) return false;
+  try {
+    await state.client.upload({ folder, filename: name, bytes: new Uint8Array(), overwrite: false });
+  } catch (error) {
+    // Someone created it between the check and the upload.
+    if (error instanceof DsmApiError && (error.code === 414 || error.code === 1805)) return false;
+    throw error;
+  }
+  return true;
+}
+
+async function createFile(folder) {
+  let prompt = {};
+  for (;;) {
+    const name = await promptFileName({
+      title: 'New file',
+      labelText: `Name of the new file in ${folder}`,
+      action: { id: 'create', label: 'Create' },
+      ...prompt,
+    });
+    if (name === null || isBusy()) return;
+    try {
+      const created = await runFileOp(() => createEmptyFile(folder, name));
+      if (!created) {
+        prompt = { value: name, problem: `"${name}" already exists in this folder.` };
+        continue;
+      }
+    } catch (error) {
+      if (handleSessionError(error)) return;
+      if (isConnectionError(error)) setConnection('offline', 'Offline');
+      await showErrorDialog("Couldn't create file", [`"${name}" was not created.`, friendlyError(error)]);
+      return;
+    }
+    markConnected();
+    showToast(`Created ${name}`, 'success');
+    await refreshFolder(folder);
+    await openFile(joinPath(folder, name));
+    return;
+  }
+}
+
+async function renameEntry(entry) {
+  const folder = dirname(entry.path);
+  let prompt = { value: entry.name };
+  for (;;) {
+    const name = await promptFileName({
+      title: 'Rename file',
+      labelText: `New name for "${entry.name}"`,
+      action: { id: 'rename', label: 'Rename' },
+      ...prompt,
+    });
+    if (name === null || name === entry.name || isBusy()) return;
+    try {
+      await runFileOp(async () => {
+        // DSM refuses taken names too, but don't rely on that alone. Changing only
+        // upper/lower case may find the file itself, so leave that case to DSM.
+        const sameIgnoringCase = name.toLowerCase() === entry.name.toLowerCase();
+        if (!sameIgnoringCase && (await pathExists(joinPath(folder, name)))) throw new DsmApiError(414);
+        await state.client.renameFile(entry.path, name);
+        // Keep the open document, including unsaved edits, under its new name.
+        const doc = state.doc;
+        if (doc?.path !== entry.path) return;
+        doc.path = joinPath(folder, name);
+        doc.name = name;
+        renderDocMeta();
+        if (doc.kind === 'image') els.imageView.alt = name;
+        renderHighlightNow(); // the detected syntax can depend on the name
+      });
+    } catch (error) {
+      if (handleSessionError(error)) return;
+      if (error instanceof DsmApiError && error.code === 414) {
+        prompt = { value: name, problem: `"${name}" already exists in this folder.` };
+        continue;
+      }
+      if (isConnectionError(error)) setConnection('offline', 'Offline');
+      await showErrorDialog("Couldn't rename file", [`"${entry.name}" was not renamed.`, friendlyError(error)]);
+      return;
+    }
+    markConnected();
+    showToast(`Renamed ${entry.name} to ${name}`, 'success');
+    await refreshFolder(folder, { clearFilter: false });
+    return;
+  }
+}
+
+async function deleteEntry(entry) {
+  if (isBusy() || !(await confirmDelete(entry)) || isBusy()) return;
+  const folder = dirname(entry.path);
+  try {
+    await runFileOp(async () => {
+      await state.client.deleteFile(entry.path);
+      if (state.doc?.path === entry.path) closeDoc();
+    });
+  } catch (error) {
+    if (handleSessionError(error)) return;
+    if (isConnectionError(error)) setConnection('offline', 'Offline');
+    await showErrorDialog("Couldn't delete file", [`"${entry.name}" was not deleted.`, friendlyError(error)]);
+    return;
+  }
+  markConnected();
+  showToast(`Deleted ${entry.name}`, 'success');
+  await refreshFolder(folder, { clearFilter: false });
+}
+
+/* ----------------------------------------------------------- Context menu */
+
+function closeContextMenu({ restoreFocus = false } = {}) {
+  if (els.contextMenu.hidden) return;
+  els.contextMenu.hidden = true;
+  els.contextMenu.replaceChildren();
+  const target = contextMenuFocus;
+  contextMenuFocus = null;
+  if (restoreFocus && target?.isConnected) target.focus();
+}
+
+function openContextMenu(items, x, y) {
+  closeContextMenu();
+  contextMenuFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+  for (const item of items) {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.id = `context-${item.id}`;
+    button.className = `context-item${item.danger ? ' is-danger' : ''}`;
+    button.setAttribute('role', 'menuitem');
+    button.tabIndex = -1;
+    button.textContent = item.label;
+    button.disabled = Boolean(item.disabled);
+    button.addEventListener('click', () => {
+      closeContextMenu({ restoreFocus: true });
+      item.run();
+    });
+    els.contextMenu.append(button);
+  }
+  els.contextMenu.hidden = false;
+  const { width, height } = els.contextMenu.getBoundingClientRect();
+  els.contextMenu.style.left = `${Math.max(4, Math.min(x, window.innerWidth - width - 4))}px`;
+  els.contextMenu.style.top = `${Math.max(4, Math.min(y, window.innerHeight - height - 4))}px`;
+  (els.contextMenu.querySelector('button:not(:disabled)') || els.contextMenu).focus();
+}
+
+function handleBrowserContextMenu(event) {
+  event.preventDefault();
+  if (state.listLoading || state.listError) return;
+  const button = event.target.closest('button.entry');
+  const entry = button ? state.visibleEntries[Number(button.dataset.index)] : null;
+  const folder = state.currentDir;
+  if (button) button.focus({ preventScroll: true });
+
+  const items = [
+    {
+      id: 'new-file',
+      label: 'New file…',
+      disabled: state.viewingShares || isBusy(), // files can't live outside a shared folder
+      run: () => createFile(folder),
+    },
+  ];
+  if (entry && !entry.isdir) {
+    items.push(
+      {
+        id: 'rename',
+        label: 'Rename…',
+        disabled: isBusy(),
+        run: () => renameEntry(entry),
+      },
+      {
+        id: 'delete',
+        label: 'Delete…',
+        danger: true,
+        disabled: isBusy(),
+        run: () => deleteEntry(entry),
+      },
+    );
+  }
+
+  // The keyboard's menu key can report no pointer position.
+  const rect = (button || els.fileListWrap).getBoundingClientRect();
+  const fromKeyboard = event.clientX === 0 && event.clientY === 0;
+  openContextMenu(
+    items,
+    fromKeyboard ? rect.left + 24 : event.clientX,
+    fromKeyboard ? rect.top + 24 : event.clientY,
+  );
+}
+
+function handleContextMenuKeydown(event) {
+  if (event.key === 'Escape' || event.key === 'Tab') {
+    event.preventDefault();
+    closeContextMenu({ restoreFocus: true });
+    return;
+  }
+  const step = { ArrowDown: 1, ArrowUp: -1 }[event.key];
+  if (!step) return;
+  event.preventDefault();
+  const buttons = [...els.contextMenu.querySelectorAll('button:not(:disabled)')];
+  if (buttons.length === 0) return;
+  const index = buttons.indexOf(document.activeElement);
+  buttons[(index + step + buttons.length) % buttons.length].focus();
+}
+
+/* ---------------------------------------------------------------- Tab key */
+
+/** Replace a textarea range as if typed, so the browser's undo keeps working. */
+function replaceText(start, end, text) {
+  const area = els.textarea;
+  area.setSelectionRange(start, end);
+  if (document.execCommand('insertText', false, text)) return;
+  area.setRangeText(text, start, end, 'end');
+  area.dispatchEvent(new Event('input', { bubbles: true }));
+}
+
+/**
+ * Tab inserts a tab, or indents every line of a multi-line selection.
+ * Escape followed by Tab, or Shift+Tab, still moves focus for keyboard users.
+ */
+function handleEditorKeydown(event) {
+  if (event.key === 'Escape') {
+    tabMovesFocus = true;
+    return;
+  }
+  if (event.key !== 'Tab') {
+    if (event.key !== 'Shift') tabMovesFocus = false;
+    return;
+  }
+  if (tabMovesFocus || event.isComposing) return;
+  if (event.shiftKey || event.ctrlKey || event.metaKey || event.altKey) return;
+  event.preventDefault();
+
+  const { value, selectionStart, selectionEnd } = els.textarea;
+  if (!value.slice(selectionStart, selectionEnd).includes('\n')) {
+    replaceText(selectionStart, selectionEnd, '\t');
+    return;
+  }
+  const start = selectionStart === 0 ? 0 : value.lastIndexOf('\n', selectionStart - 1) + 1;
+  // A selection ending at the start of a line does not include that line.
+  const end = value[selectionEnd - 1] === '\n' ? selectionEnd - 1 : selectionEnd;
+  const indented = value.slice(start, end).replace(/^(?=[^\n])/gm, '\t');
+  replaceText(start, end, indented);
+  els.textarea.setSelectionRange(start, start + indented.length);
 }
 
 /* --------------------------------------------------------------- Session */
@@ -1227,6 +1756,25 @@ function bindEvents() {
     if (entry) handleEntryClick(entry);
   });
 
+  els.fileListWrap.addEventListener('contextmenu', handleBrowserContextMenu);
+  // Not 'scroll': focusing a partly visible entry scrolls it into view.
+  els.fileListWrap.addEventListener('wheel', () => closeContextMenu(), { passive: true });
+  els.contextMenu.addEventListener('keydown', handleContextMenuKeydown);
+  els.contextMenu.addEventListener('contextmenu', (event) => event.preventDefault());
+  document.addEventListener(
+    'pointerdown',
+    (event) => {
+      if (!els.contextMenu.contains(event.target)) closeContextMenu();
+    },
+    true,
+  );
+  window.addEventListener('blur', () => closeContextMenu());
+  window.addEventListener('resize', () => closeContextMenu());
+
+  els.textarea.addEventListener('keydown', handleEditorKeydown);
+  els.textarea.addEventListener('blur', () => {
+    tabMovesFocus = false;
+  });
   els.textarea.addEventListener('input', () => {
     updateDocControls();
     scheduleHighlight();
@@ -1244,6 +1792,9 @@ function bindEvents() {
 
   els.saveButton.addEventListener('click', () => {
     saveDoc();
+  });
+  els.downloadButton.addEventListener('click', () => {
+    downloadDoc();
   });
   els.reloadButton.addEventListener('click', () => {
     reloadDoc();

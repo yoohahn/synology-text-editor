@@ -5,6 +5,9 @@ import {
   analyzeBytes,
   encodeText,
   detectEol,
+  detectImage,
+  isPdf,
+  hasMixedEol,
   formatBytes,
   encodingLabel,
   eolLabel,
@@ -24,8 +27,8 @@ const utf16be = (text) => {
   return Buffer.concat([Buffer.from([0xfe, 0xff]), be]);
 };
 
-test('SIZE_CONFIRM_THRESHOLD is exactly 1 MiB', () => {
-  assert.equal(SIZE_CONFIRM_THRESHOLD, 1024 * 1024);
+test('SIZE_CONFIRM_THRESHOLD is exactly 20 MiB', () => {
+  assert.equal(SIZE_CONFIRM_THRESHOLD, 20 * 1024 * 1024);
 });
 
 test('plain UTF-8 text is decoded as text', () => {
@@ -35,6 +38,7 @@ test('plain UTF-8 text is decoded as text', () => {
     encoding: 'utf-8',
     bom: false,
     eol: 'lf',
+    mixedEol: false,
     text: 'hello world\nsecond line\n',
   });
 });
@@ -137,6 +141,37 @@ test('detectEol picks the dominant line ending, preferring CRLF on ties', () => 
   assert.equal(detectEol('a\r\nb\nc\r\n'), 'crlf');
   assert.equal(detectEol('a\nb\nc\r\n'), 'lf');
   assert.equal(detectEol('a\r\nb\n'), 'crlf');
+});
+
+test('detectImage recognizes images by content', () => {
+  const pad = Buffer.alloc(8);
+  const cases = {
+    PNG: Buffer.from('89504e470d0a1a0a', 'hex'),
+    JPEG: Buffer.from('ffd8ffe0', 'hex'),
+    GIF: Buffer.from('GIF89a'),
+    WebP: Buffer.from('RIFF\0\0\0\0WEBP'),
+    AVIF: Buffer.from('\0\0\0\x20ftypavif'),
+    HEIC: Buffer.from('\0\0\0\x20ftypheic'),
+    BMP: Buffer.from('BM'),
+    ICO: Buffer.from([0, 0, 1, 0]),
+  };
+  for (const [label, head] of Object.entries(cases)) {
+    assert.equal(detectImage(new Uint8Array(Buffer.concat([head, pad])))?.label, label);
+  }
+  assert.equal(detectImage(new Uint8Array(Buffer.from('PK\x03\x04'))), null);
+  assert.equal(detectImage(new Uint8Array()), null);
+});
+
+test('isPdf recognizes PDF files by content', () => {
+  assert.equal(isPdf(Buffer.from('%PDF-1.7\n')), true);
+  assert.equal(isPdf(Buffer.from('% PDF notes\n')), false);
+  assert.equal(isPdf(new Uint8Array()), false);
+});
+
+test('mixed line endings are detected', () => {
+  for (const text of ['', 'none', 'a\nb\n', 'a\r\nb\r\n', 'a\rb\r']) assert.equal(hasMixedEol(text), false);
+  for (const text of ['a\r\nb\n', 'a\rb\n', 'a\r\nb\r']) assert.equal(hasMixedEol(text), true);
+  assert.equal(analyzeBytes(Buffer.from('a\r\nb\n')).mixedEol, true);
 });
 
 test('encodeText normalizes textarea line endings to the original style', () => {

@@ -42,6 +42,8 @@ export const DSM_ERROR_DESCRIPTIONS = Object.freeze({
   420: 'Illegal file name on a FAT file system.',
   421: 'The file is busy. Try again in a moment.',
   599: 'No such file operation task.',
+  900: 'The file could not be deleted.',
+  1200: 'The file could not be renamed.',
   1800: 'The upload was incomplete; the received size did not match.',
   1801: 'The upload timed out.',
   1802: 'The upload did not include a file name.',
@@ -56,12 +58,14 @@ export function describeDsmError(code) {
 
 /** An error reported by a DSM Web API (`success: false`). */
 export class DsmApiError extends Error {
-  constructor(code, { message, api, method } = {}) {
+  constructor(code, { message, api, method, details } = {}) {
     super(message || describeDsmError(code));
     this.name = 'DsmApiError';
     this.code = code;
     this.api = api;
     this.method = method;
+    /** Per-path errors, e.g. [{ code, path }], when DSM reports them. */
+    this.details = Array.isArray(details) ? details : [];
     this.isSessionError = SESSION_ERROR_CODES.has(code);
   }
 }
@@ -240,7 +244,7 @@ export class FileStationClient {
     }
 
     const code = typeof payload.error?.code === 'number' ? payload.error.code : 100;
-    const error = new DsmApiError(code, { api, method });
+    const error = new DsmApiError(code, { api, method, details: payload.error?.errors });
     if (error.isSessionError && retry) {
       await this._refreshToken();
       return this._apiCall(api, version, method, params, { retry: false });
@@ -293,12 +297,7 @@ export class FileStationClient {
     return first;
   }
 
-  /**
-   * Download the raw bytes of a single file. Uses `mode=download` so DSM
-   * always returns the contents as an attachment rather than rendering them.
-   */
-  async download(path, { retry = true } = {}) {
-    const token = await this.getToken();
+  _downloadUrl(path, token) {
     const query = this._query({
       api: 'SYNO.FileStation.Download',
       version: 2,
@@ -307,9 +306,28 @@ export class FileStationClient {
       mode: 'download',
       SynoToken: token,
     });
+    return `${this.entryUrl}?${query.toString()}`;
+  }
+
+  /**
+   * URL that lets the browser itself save a file to disk, streamed from the NAS
+   * instead of through memory. Checks first that the file and session are fine,
+   * because the browser would otherwise save DSM's error reply as the file.
+   */
+  async getDownloadUrl(path) {
+    await this.getInfo(path);
+    return this._downloadUrl(path, await this.getToken());
+  }
+
+  /**
+   * Download the raw bytes of a single file. Uses `mode=download` so DSM
+   * always returns the contents as an attachment rather than rendering them.
+   */
+  async download(path, { retry = true } = {}) {
+    const token = await this.getToken();
     let response;
     try {
-      response = await this.fetchImpl(`${this.entryUrl}?${query.toString()}`, {
+      response = await this.fetchImpl(this._downloadUrl(path, token), {
         method: 'GET',
         credentials: 'same-origin',
         cache: 'no-store',
@@ -322,27 +340,24 @@ export class FileStationClient {
       throw new DsmConnectionError();
     }
 
-    const contentType = (response.headers.get('content-type') || '').toLowerCase();
-    const mightBeApiResponse =
-      !response.ok || contentType.includes('application/json') || contentType.includes('text/html');
-
-    if (!mightBeApiResponse) {
-      try {
-        return new Uint8Array(await response.arrayBuffer());
-      } catch {
-        throw new DsmConnectionError('The download was interrupted before it finished. Try again.');
-      }
-    }
-
-    let text = '';
+    // Always read raw bytes: decoding and re-encoding file content would drop a
+    // BOM and replace invalid UTF-8, hiding both from the binary detection.
+    let bytes;
     try {
-      text = await response.text();
+      bytes = new Uint8Array(await response.arrayBuffer());
     } catch {
-      throw new DsmConnectionError();
+      throw new DsmConnectionError('The download was interrupted before it finished. Try again.');
     }
+
+    const contentType = (response.headers.get('content-type') || '').toLowerCase();
+    const isJson = contentType.includes('application/json');
+    const isHtml = contentType.includes('text/html');
+    if (response.ok && !isJson && !isHtml) return bytes;
+
+    // Might be an API error or a login page instead of the file.
     let payload = null;
     try {
-      payload = JSON.parse(text);
+      payload = JSON.parse(new TextDecoder().decode(bytes));
     } catch {
       payload = null;
     }
@@ -365,13 +380,8 @@ export class FileStationClient {
       throw error;
     }
 
-    if (!response.ok || contentType.includes('text/html')) {
-      if (
-        response.status === 401 ||
-        response.status === 403 ||
-        contentType.includes('text/html') ||
-        response.redirected
-      ) {
+    if (!response.ok || isHtml) {
+      if (response.status === 401 || response.status === 403 || isHtml || response.redirected) {
         throw new DsmSessionError();
       }
       throw new DsmApiError(0, {
@@ -383,21 +393,46 @@ export class FileStationClient {
 
     // A JSON file served with a JSON content type instead of octet-stream:
     // it is file content, not an API envelope.
-    if (contentType.includes('application/json') && payload !== null) {
-      return new TextEncoder().encode(text);
-    }
+    return bytes;
+  }
 
-    throw new DsmApiError(0, {
-      api: 'SYNO.FileStation.Download',
-      method: 'download',
-      message: 'The NAS returned an unexpected response while downloading the file.',
-    });
+  /**
+   * Delete one file. `delete` is the blocking variant, so the file is gone (or
+   * in the shared folder's recycle bin) when this resolves.
+   */
+  async deleteFile(path) {
+    try {
+      await this._apiCall('SYNO.FileStation.Delete', 2, 'delete', { path: [path], recursive: false });
+    } catch (error) {
+      // 900 only says "failed to delete"; the reason is in the per-path error.
+      const reason = error instanceof DsmApiError ? error.details[0]?.code : undefined;
+      if (typeof reason !== 'number') throw error;
+      throw new DsmApiError(reason, { api: 'SYNO.FileStation.Delete', method: 'delete' });
+    }
+  }
+
+  /**
+   * Rename one file within its folder. DSM never replaces an existing file: a
+   * taken name fails with code 414.
+   */
+  async renameFile(path, name) {
+    try {
+      await this._apiCall('SYNO.FileStation.Rename', 2, 'rename', { path: [path], name: [name] });
+    } catch (error) {
+      // 1200 only says "failed to rename"; the reason is in the per-path error.
+      const reason = error instanceof DsmApiError ? error.details[0]?.code : undefined;
+      if (typeof reason !== 'number') throw error;
+      throw new DsmApiError(reason, { api: 'SYNO.FileStation.Rename', method: 'rename' });
+    }
   }
 
   /**
    * Overwrite (or create) a file by uploading new bytes into its folder.
    * Parameters are sent before the file part, as File Station requires the
    * file content to be the last multipart part.
+   *
+   * Resolves only when DSM confirms the write. With `overwrite: false` an
+   * existing file is left alone and the call fails with code 414 or 1805.
    *
    * @param {{
    *   folder: string,
@@ -437,7 +472,9 @@ export class FileStationClient {
     form.append('method', 'upload');
     form.append('path', folder);
     form.append('create_parents', createParents ? 'true' : 'false');
-    form.append('overwrite', overwrite ? 'true' : 'false');
+    // DSM reads overwrite=false as "skip, but report success". Leaving it out
+    // makes an existing file an error instead.
+    if (overwrite) form.append('overwrite', 'true');
     if (mtime !== undefined) form.append('mtime', String(mtime));
     if (crtime !== undefined) form.append('crtime', String(crtime));
     form.append('file', new Blob([data], { type: 'application/octet-stream' }), filename);
@@ -506,8 +543,8 @@ export class FileStationClient {
       });
     }
 
-    if (payload === null && text.trim() !== '') {
-      // A non-JSON body from an upload endpoint is not a success envelope.
+    if (payload?.success !== true) {
+      // Never report a save as done without an explicit success envelope.
       throw new DsmApiError(0, {
         api: 'SYNO.FileStation.Upload',
         method: 'upload',
@@ -515,6 +552,10 @@ export class FileStationClient {
       });
     }
 
-    return payload?.data ?? {};
+    if (payload.data?.blSkip === true) {
+      throw new DsmApiError(414, { api: 'SYNO.FileStation.Upload', method: 'upload' });
+    }
+
+    return payload.data ?? {};
   }
 }

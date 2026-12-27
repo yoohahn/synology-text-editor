@@ -360,12 +360,91 @@ test('download accepts a JSON file served with a JSON content type', async () =>
   assert.equal(Buffer.from(bytes).toString('utf8'), jsonFile);
 });
 
+test('download keeps the exact bytes of files served as JSON', async () => {
+  for (const content of [
+    [0xef, 0xbb, 0xbf, 0x7b, 0x7d], // BOM
+    [0x22, 0xe9, 0x22], // invalid UTF-8
+    [0x7b, 0x6f, 0x6f, 0x70, 0x73], // not valid JSON
+  ]) {
+    const fake = fakeFetch(({ url }) =>
+      isTokenCall({ url })
+        ? tokenOk('tok')
+        : new Response(new Uint8Array(content), { headers: { 'content-type': 'application/json' } }),
+    );
+    const bytes = await new FileStationClient({ fetchImpl: fake.fetchImpl }).download('/home/a.json');
+    assert.deepEqual([...bytes], content);
+  }
+});
+
 test('download wraps network failures', async () => {
   const fake = fakeFetch(({ url }) => {
     if (isTokenCall({ url })) return tokenOk('tok');
     throw new TypeError('socket hang up');
   });
   await assert.rejects(new FileStationClient({ fetchImpl: fake.fetchImpl }).download('/home/a.txt'), DsmConnectionError);
+});
+
+test('getDownloadUrl checks the file first and returns a URL with a fresh token', async () => {
+  let issued = 0;
+  let missing = false;
+  let infoCalls = 0;
+  const fake = fakeFetch(({ url }) => {
+    if (isTokenCall({ url })) return tokenOk(`tok-${(issued += 1)}`);
+    infoCalls += 1;
+    if (infoCalls === 1) return apiError(119); // stale token
+    const file = missing ? { code: 408, path: '/home/a' } : { name: 'a', path: '/home/a', isdir: false };
+    return jsonResponse({ success: true, data: { files: [file] } });
+  });
+  const client = new FileStationClient({ fetchImpl: fake.fetchImpl });
+  const params = new URL(await client.getDownloadUrl('/home/å & b.txt'), 'http://nas.test').searchParams;
+  assert.equal(params.get('api'), 'SYNO.FileStation.Download');
+  assert.equal(params.get('mode'), 'download');
+  assert.equal(params.get('path'), '/home/å & b.txt');
+  assert.equal(params.get('SynoToken'), 'tok-2');
+  missing = true;
+  await assert.rejects(client.getDownloadUrl('/home/a'), (error) => error instanceof DsmApiError && error.code === 408);
+});
+
+/* ------------------------------------------------------------------ Delete */
+
+test('deleteFile deletes one path without recursion and surfaces the per-path reason', async () => {
+  let reply = () => jsonResponse({ success: true });
+  const fake = fakeFetch(({ url }) => (isTokenCall({ url }) ? tokenOk('tok') : reply()));
+  const client = new FileStationClient({ fetchImpl: fake.fetchImpl });
+  await client.deleteFile('/home/a, b.txt');
+  const params = fake.calls[1].url.searchParams;
+  assert.equal(params.get('api'), 'SYNO.FileStation.Delete');
+  assert.equal(params.get('version'), '2');
+  assert.equal(params.get('method'), 'delete');
+  assert.deepEqual(JSON.parse(params.get('path')), ['/home/a, b.txt']);
+  assert.equal(params.get('recursive'), 'false');
+
+  reply = () =>
+    jsonResponse({ success: false, error: { code: 900, errors: [{ code: 407, path: '/home/a' }] } });
+  await assert.rejects(client.deleteFile('/home/a'), (error) => error instanceof DsmApiError && error.code === 407);
+  reply = () => apiError(900);
+  await assert.rejects(client.deleteFile('/home/a'), (error) => error instanceof DsmApiError && error.code === 900);
+});
+
+/* ------------------------------------------------------------------ Rename */
+
+test('renameFile renames one path and surfaces the per-path reason', async () => {
+  let reply = () => jsonResponse({ success: true, data: { files: [] } });
+  const fake = fakeFetch(({ url }) => (isTokenCall({ url }) ? tokenOk('tok') : reply()));
+  const client = new FileStationClient({ fetchImpl: fake.fetchImpl });
+  await client.renameFile('/home/a, b.txt', 'å "c".txt');
+  const params = fake.calls[1].url.searchParams;
+  assert.equal(params.get('api'), 'SYNO.FileStation.Rename');
+  assert.equal(params.get('version'), '2');
+  assert.equal(params.get('method'), 'rename');
+  assert.deepEqual(JSON.parse(params.get('path')), ['/home/a, b.txt']);
+  assert.deepEqual(JSON.parse(params.get('name')), ['å "c".txt']);
+
+  reply = () =>
+    jsonResponse({ success: false, error: { code: 1200, errors: [{ code: 414, path: '/home/a' }] } });
+  await assert.rejects(client.renameFile('/home/a', 'b'), (error) => error instanceof DsmApiError && error.code === 414);
+  reply = () => apiError(1200);
+  await assert.rejects(client.renameFile('/home/a', 'b'), (error) => error instanceof DsmApiError && error.code === 1200);
 });
 
 /* ------------------------------------------------------------------ Upload */
@@ -439,7 +518,8 @@ test('upload encodes optional flags and timestamps', async () => {
   assert.ok(keys.indexOf('mtime') < keys.indexOf('file'));
   assert.ok(keys.indexOf('crtime') < keys.indexOf('file'));
   const fields = Object.fromEntries(entries.slice(0, -1).map(([key, value]) => [key, value]));
-  assert.equal(fields.overwrite, 'false');
+  // DSM treats overwrite=false as "skip and report success", so it is left out.
+  assert.equal('overwrite' in fields, false);
   assert.equal(fields.create_parents, 'true');
   assert.equal(fields.mtime, '1700000000000');
   assert.equal(fields.crtime, '1600000000000');
@@ -497,11 +577,13 @@ test('upload refreshes a stale token once and rebuilds the multipart body', asyn
   assert.deepEqual(new Uint8Array(await file.arrayBuffer()), bytes);
 });
 
-test('upload accepts an empty 2xx response and reports HTML/HTTP failures', async () => {
+test('upload requires a success envelope and reports HTML/HTTP failures', async () => {
   let responseKind = 'empty';
   const fake = fakeFetch(({ url }) => {
     if (isTokenCall({ url })) return tokenOk('tok');
     if (responseKind === 'empty') return new Response('', { status: 200 });
+    if (responseKind === 'no-success') return jsonResponse({});
+    if (responseKind === 'skipped') return jsonResponse({ success: true, data: { blSkip: true } });
     if (responseKind === 'html') {
       return new Response('<html>login</html>', { status: 200, headers: { 'content-type': 'text/html' } });
     }
@@ -513,7 +595,12 @@ test('upload accepts an empty 2xx response and reports HTML/HTTP failures', asyn
   const client = new FileStationClient({ fetchImpl: fake.fetchImpl });
   const options = { folder: '/home', filename: 'x.txt', bytes: new Uint8Array([0x78]) };
 
-  assert.deepEqual(await client.upload(options), {});
+  const unexpected = (error) => error instanceof DsmApiError && /unexpected response/i.test(error.message);
+  await assert.rejects(client.upload(options), unexpected);
+  responseKind = 'no-success';
+  await assert.rejects(client.upload(options), unexpected);
+  responseKind = 'skipped';
+  await assert.rejects(client.upload(options), (error) => error instanceof DsmApiError && error.code === 414);
   responseKind = 'html';
   await assert.rejects(client.upload(options), DsmSessionError);
   responseKind = 'garbage';

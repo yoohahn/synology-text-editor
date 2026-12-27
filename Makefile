@@ -1,7 +1,7 @@
 SHELL := /bin/sh
 
 PKG_NAME := simpletexteditor
-PKG_VERSION ?= 1.0.0
+PKG_VERSION ?= 1.1.0
 PKG_BUILD ?= 0001
 SPK_VERSION := $(PKG_VERSION)-$(PKG_BUILD)
 
@@ -45,6 +45,10 @@ release:
 	@mkdir -p "$(STAGE_DIR)/package" "$(STAGE_DIR)/spk/scripts" "$(STAGE_DIR)/spk/conf" "$(DIST_DIR)"
 	@cp -R package/ui "$(STAGE_DIR)/package/ui"
 	@find "$(STAGE_DIR)/package" -name '.DS_Store' -delete
+	# Versioned asset URLs keep browsers from running cached files after an upgrade.
+	@for file in index.html js/app.js; do \
+		sed 's/@VERSION@/$(SPK_VERSION)/g' "package/ui/$$file" > "$(STAGE_DIR)/package/ui/$$file" || exit 1; \
+	done
 	@COPYFILE_DISABLE=1 tar --format ustar -czf "$(STAGE_DIR)/spk/package.tgz" -C "$(STAGE_DIR)/package" ui
 	@sed 's/@VERSION@/$(SPK_VERSION)/g' spk/INFO > "$(STAGE_DIR)/spk/INFO"
 	@cp spk/conf/privilege "$(STAGE_DIR)/spk/conf/privilege"

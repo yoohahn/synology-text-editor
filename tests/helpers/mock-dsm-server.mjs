@@ -4,8 +4,9 @@
  *
  * It serves the static UI at /webman/3rdparty/simpletexteditor/ and implements
  * SYNO.API.Auth (method=token), SYNO.FileStation.List (list_share, list,
- * getinfo), SYNO.FileStation.Download (download) and
- * SYNO.FileStation.Upload (upload) against an in-memory file system.
+ * getinfo), SYNO.FileStation.Download (download), SYNO.FileStation.Delete
+ * (delete), SYNO.FileStation.Rename (rename) and SYNO.FileStation.Upload
+ * (upload) against an in-memory file system.
  *
  * Used by the Playwright E2E tests and by `make dev` for manual testing.
  * Test-only control endpoints live under /__mock/*. `/mock/desktop` serves a
@@ -52,6 +53,27 @@ function makeLargeText(minBytes) {
   let text = '';
   while (Buffer.byteLength(text) < minBytes) text += line;
   return Buffer.from(text, 'utf8');
+}
+
+/** A one-page, pure ASCII PDF. */
+function createPdf(text) {
+  const content = `BT /F1 36 Tf 60 700 Td (${text}) Tj ET`;
+  const objects = [
+    '<< /Type /Catalog /Pages 2 0 R >>',
+    '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+    '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>',
+    `<< /Length ${content.length} >>\nstream\n${content}\nendstream`,
+    '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>',
+  ];
+  let pdf = '%PDF-1.4\n';
+  const offsets = objects.map((object, index) => {
+    const offset = pdf.length;
+    pdf += `${index + 1} 0 obj\n${object}\nendobj\n`;
+    return `${String(offset).padStart(10, '0')} 00000 n \n`;
+  });
+  const xref = pdf.length;
+  pdf += `xref\n0 6\n0000000000 65535 f \n${offsets.join('')}`;
+  return `${pdf}trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF\n`;
 }
 
 function createDefaultFs() {
@@ -105,6 +127,7 @@ function createDefaultFs() {
   );
   addFile('/home/notes.txt', 'Café notes — naïve résumé\n日本語のテキストも編集できます。\n');
   addFile('/home/crlf.txt', 'first line\r\nsecond line\r\nthird line\r\n');
+  addFile('/home/mixed-eol.txt', 'one\r\ntwo\r\nthree\n');
   addFile('/home/utf16.txt', utf16leBuffer('Hello UTF-16\r\nSecond line\r\n'));
   addFile(
     '/home/bom.txt',
@@ -118,12 +141,17 @@ function createDefaultFs() {
   addFile('/home/projects/sample.json', '{\n  "name": "simple-text-editor",\n  "version": 1\n}\n');
   addFile('/home/my folder/with space.txt', 'A file inside a folder whose name contains a space.\n');
   addFile('/home/images/logo.png', Buffer.concat([Buffer.from('89504e470d0a1a0a', 'hex'), Buffer.from([0, 0, 0, 13, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10])]));
+  // logo.png above is only a PNG header; these are real images.
+  for (const size of [48, 256]) {
+    addFile(`/home/images/icon-${size}.png`, fs.readFileSync(path.join(UI_DIR, 'images', `icon_${size}.png`)));
+  }
+  addFile('/home/manual.pdf', createPdf('Hello PDF'));
   addFile('/home/archive.bin', Buffer.from([0x50, 0x4b, 0x03, 0x04, 0x14, 0x00, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00]));
   addFile('/home/latin1.txt', Buffer.from([0x43, 0x61, 0x66, 0xe9, 0x20, 0x0a]));
   addFile('/home/large/large.txt', makeLargeText(1024 * 1024 + 51200));
-  addFile('/home/large/exactly-1mb.txt', Buffer.alloc(1024 * 1024, 0x61));
-  addFile('/home/large/just-under-1mb.txt', Buffer.alloc(1024 * 1024 - 1, 0x62));
-  // Large but under 1 MiB, so it opens without confirmation. Above the
+  addFile('/home/large/exactly-20mb.bin', Buffer.alloc(20 * 1024 * 1024));
+  addFile('/home/large/just-under-20mb.bin', Buffer.alloc(20 * 1024 * 1024 - 1));
+  // Large but under 20 MiB, so it opens without confirmation. Above the
   // highlighting cutoff, so the editor must fall back to plain text rendering.
   addFile(
     '/home/large/big.js',
@@ -537,7 +565,10 @@ async function handleWebApi(state, req, res, url) {
       return;
     }
     if (existing && fields.overwrite !== 'true') {
-      sendApiError(res, 1805);
+      // Like DSM: overwrite=false skips but reports success; leaving the
+      // parameter out is an error.
+      if (fields.overwrite === 'false') sendJson(res, 200, { success: true, data: { blSkip: true } });
+      else sendApiError(res, 414);
       return;
     }
     const node = existing || {
@@ -549,7 +580,7 @@ async function handleWebApi(state, req, res, url) {
     node.content = Buffer.from(filePart.data);
     node.mtime = bumpMtime(existing?.mtime);
     state.fs.set(destPath, node);
-    sendJson(res, 200, { success: true });
+    sendJson(res, 200, { success: true, data: { blSkip: false, file: filename } });
     return;
   }
 
@@ -648,6 +679,44 @@ async function handleWebApi(state, req, res, url) {
       'Cache-Control': 'no-store',
     });
     res.end(node.content);
+    return;
+  }
+
+  if (api === 'SYNO.FileStation.Delete' && method === 'delete') {
+    const requested = listParamPath(url.searchParams.get('path')) || '';
+    appendLog(state, { api, method, path: requested, recursive: url.searchParams.get('recursive') });
+    const node = state.fs.get(requested);
+    const code = !node ? 408 : !node.writable ? 407 : 0;
+    if (code) {
+      sendJson(res, 200, { success: false, error: { code: 900, errors: [{ code, path: requested }] } });
+      return;
+    }
+    state.fs.delete(requested);
+    sendJson(res, 200, { success: true });
+    return;
+  }
+
+  // Files only: renaming a folder would also have to move its children.
+  if (api === 'SYNO.FileStation.Rename' && method === 'rename') {
+    const requested = listParamPath(url.searchParams.get('path')) || '';
+    const name = listParamPath(url.searchParams.get('name')) || '';
+    appendLog(state, { api, method, path: requested, name });
+    const node = state.fs.get(requested);
+    const destPath = `${parentPath(requested)}/${name}`;
+    let code = 0;
+    if (!node || node.isdir) code = 408;
+    else if (!node.writable) code = 407;
+    else if (!name || name.includes('/')) code = 419;
+    else if (state.fs.has(destPath)) code = 414;
+    if (code) {
+      sendJson(res, 200, { success: false, error: { code: 1200, errors: [{ code, path: requested }] } });
+      return;
+    }
+    state.fs.delete(requested);
+    node.name = name;
+    node.path = destPath;
+    state.fs.set(destPath, node);
+    sendJson(res, 200, { success: true, data: { files: [nodeToEntry(node, { withAdditional: false })] } });
     return;
   }
 

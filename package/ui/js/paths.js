@@ -4,32 +4,6 @@
  * lists shared folders.
  */
 
-export class PathError extends Error {
-  constructor(message) {
-    super(message);
-    this.name = 'PathError';
-  }
-}
-
-/**
- * Clean up a path typed or returned by the API.
- * @param {string} input
- * @returns {string}
- */
-export function normalizePath(input) {
-  if (typeof input !== 'string') throw new PathError('Enter a file or folder path.');
-  let path = input.trim();
-  if (!path) throw new PathError('Enter a file or folder path.');
-  if (!path.startsWith('/')) path = `/${path}`;
-  path = path.replace(/\/+/g, '/');
-  if (path.length > 1 && path.endsWith('/')) path = path.slice(0, -1);
-  const segments = path.split('/').slice(1);
-  if (segments.some((segment) => segment === '.' || segment === '..')) {
-    throw new PathError('Paths containing "." or ".." segments are not supported.');
-  }
-  return path;
-}
-
 /** True for the virtual root (shared folder list). */
 export function isRootPath(path) {
   return !path || path === '/';
@@ -73,7 +47,16 @@ export function breadcrumbs(path) {
   return crumbs;
 }
 
-/** True if the path points directly inside a shared folder root. */
-export function isShareRoot(path) {
-  return !isRootPath(path) && path.indexOf('/', 1) === -1;
+/**
+ * Explain why a name can't be used for a new file, or return null if it can.
+ * @param {string} name
+ * @returns {string|null}
+ */
+export function fileNameProblem(name) {
+  if (!name) return 'Enter a file name.';
+  if (name === '.' || name === '..') return 'That name is reserved.';
+  if (name.includes('/')) return "A file name can't contain a slash (/).";
+  if (/[\u0000-\u001f\u007f]/.test(name)) return "A file name can't contain control characters.";
+  if (new TextEncoder().encode(name).length > 255) return 'That file name is too long.';
+  return null;
 }

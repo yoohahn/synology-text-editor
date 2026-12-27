@@ -1205,12 +1205,13 @@ function tokenizeMakeCode(text, tokens) {
     return;
   }
 
-  const assignment = /^([^\s:=+?!][^:=]*?)([ \t]*)(:::=|::=|:=|\?=|\+=|!=|=)[ \t]*(.*)$/.exec(text);
+  const assignment = /^([^\s:=+?!][^:=]*?)([ \t]*)(:::=|::=|:=|\?=|\+=|!=|=)([ \t]*)(.*)$/.exec(text);
   if (assignment) {
     pushToken(tokens, 'variable', assignment[1]);
     if (assignment[2]) pushToken(tokens, null, assignment[2]);
     pushToken(tokens, 'operator', assignment[3]);
-    pushMakeValue(assignment[4], tokens);
+    pushToken(tokens, null, assignment[4]);
+    pushMakeValue(assignment[5], tokens);
     return;
   }
 

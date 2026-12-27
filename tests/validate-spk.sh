@@ -1,7 +1,7 @@
 #!/bin/sh
 # Structural validation for the built TextEditor .spk package.
 #
-# Usage: sh tests/validate-spk.sh dist/simpletexteditor-1.0.0-0001.spk
+# Usage: sh tests/validate-spk.sh dist/simpletexteditor-1.1.0-0001.spk
 #
 # This catches packaging mistakes that would otherwise only show up when
 # installing on DSM (wrong INFO fields, missing icons, non-executable install
@@ -266,15 +266,25 @@ assert.ok(!/\sstyle\s*=/i.test(html), 'index.html must not contain inline styles
 for (const id of ['theme-select', 'profile-select', 'editor-highlight', 'editor-textarea']) {
   assert.ok(html.includes(`id="${id}"`), `index.html is missing #${id}`);
 }
-assert.match(html, /<script[^>]+src=["']js\/theme-init\.js["']/i, 'theme init script must load before first paint');
+assert.match(html, /<script[^>]+src=["']js\/theme-init\.js\?v=[^"']+["']/i, 'theme init script must load before first paint');
 assert.ok(!/eval\s*\(|new Function\s*\(/i.test(fs.readFileSync(path.join(root, 'ui', 'js', 'app.js'), 'utf8')));
 
 for (const match of html.matchAll(/(?:src|href)=["']([^"']+)["']/g)) {
   const ref = match[1];
   if (ref.startsWith('data:') || ref.startsWith('#')) continue;
   assert.ok(!/^[a-z][a-z0-9+.-]*:/i.test(ref), `index.html uses a non-local URL: ${ref}`);
-  assert.ok(fs.existsSync(path.join(root, 'ui', ref)), `index.html references a missing file: ${ref}`);
+  assert.ok(fs.existsSync(path.join(root, 'ui', ref.split('?')[0])), `index.html references a missing file: ${ref}`);
 }
+
+// Browsers cache assets across upgrades, so every JS/CSS URL carries the version.
+const version = /^version="([^"]+)"$/m.exec(fs.readFileSync(path.join(spk, 'INFO'), 'utf8'))[1];
+const appJs = fs.readFileSync(path.join(root, 'ui', 'js', 'app.js'), 'utf8');
+const assetUrls = [
+  ...[...html.matchAll(/(?:src|href)=["']([^"']+\.(?:js|css)[^"']*)["']/g)].map((match) => match[1]),
+  ...[...appJs.matchAll(/from '(\.[^']+)'/g)].map((match) => match[1]),
+];
+assert.equal(assetUrls.length, 7, 'expected 3 assets in index.html and 4 imports in app.js');
+for (const url of assetUrls) assert.ok(url.endsWith(`?v=${version}`), `${url} must end with ?v=${version}`);
 
 // CSS and JS shipped in the package must not load anything from the network
 const uiDir = path.join(root, 'ui');

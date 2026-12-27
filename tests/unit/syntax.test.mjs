@@ -213,6 +213,32 @@ test('Makefile highlighting covers variables, targets, prerequisites, comments a
   assert.match(make, /<span class="tok-keyword">include<\/span>/);
 });
 
+test('highlighting never adds, drops or changes a character in any profile', () => {
+  const plain = (html) =>
+    html
+      .replace(/<[^>]*>/g, '')
+      .replace(/&lt;/g, '<')
+      .replace(/&gt;/g, '>')
+      .replace(/&amp;/g, '&');
+  const samples = ['APP := demo\n', 'A  ?=\t b # c\n', 'export X = 1\n', 'all: ; echo $(X)\n'];
+  const pieces = [
+    '`', '$', '{', '}', '(', ')', '<', '>', '/', '\\', '"', "'", '#', '=', ':', ' ', '\t', '\n', 'a', 'if',
+    '[', ']', '!', '*', '_', '~', '&', ';', '|', '1', '.', '-', 'https://x', 'é',
+  ];
+  let seed = 7; // fixed seed keeps failures reproducible
+  for (let i = 0; i < 3000; i += 1) {
+    let text = '';
+    for (let j = 0; j < 12; j += 1) {
+      seed = (seed * 1103515245 + 12345) % 2147483648;
+      text += pieces[Math.floor((seed / 2147483648) * pieces.length)];
+    }
+    samples.push(text);
+  }
+  for (const { id } of PROFILES) {
+    for (const text of samples) assert.equal(plain(highlight(text, id)), text, id);
+  }
+});
+
 test('Plain Text and empty input are escaped/empty without token spans', () => {
   assert.equal(highlight('', 'text'), '');
   assert.equal(

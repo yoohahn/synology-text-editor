@@ -287,17 +287,17 @@ test('detects binary files and never shows them as editable text', async ({ page
   expect(mock.state.log.filter((entry) => entry.api === 'SYNO.FileStation.Upload')).toHaveLength(0);
 });
 
-test('asks for confirmation before opening files 1 MB or larger', async ({ page, mock }) => {
+test('asks for confirmation before opening files 20 MB or larger', async ({ page, mock }) => {
   await launchApp(page, mock);
   const modal = page.locator('#modal-backdrop');
 
-  // Exactly 1 MiB asks first; Cancel does not even download the file.
-  await openPath(page, '/home/large/exactly-1mb.txt');
+  // Exactly 20 MiB asks first; Cancel does not even download the file.
+  await openPath(page, '/home/large/exactly-20mb.bin');
   await expect(modal).toBeVisible();
   await expect(page.locator('#modal-title')).toHaveText('Open large file?');
-  await expect(page.locator('#modal-body')).toContainText('"exactly-1mb.txt" is 1.00 MB');
+  await expect(page.locator('#modal-body')).toContainText('"exactly-20mb.bin" is 20.0 MB');
   await expect(page.locator('#modal-body')).toContainText('bytes');
-  await expect(page.locator('#modal-body')).toContainText('1 MB or larger');
+  await expect(page.locator('#modal-body')).toContainText('20.0 MB or larger');
   await expect(page.locator('#modal-action-cancel')).toBeFocused();
   await page.locator('#modal-action-cancel').click();
   await expect(modal).toBeHidden();
@@ -305,35 +305,32 @@ test('asks for confirmation before opening files 1 MB or larger', async ({ page,
   await expect(page.locator('#editor-doc')).toBeHidden();
   expect(
     mock.state.log.some(
-      (entry) => entry.api === 'SYNO.FileStation.Download' && entry.path === '/home/large/exactly-1mb.txt',
+      (entry) => entry.api === 'SYNO.FileStation.Download' && entry.path === '/home/large/exactly-20mb.bin',
     ),
   ).toBe(false);
 
   // Escape also dismisses the confirmation without opening.
-  await openPath(page, '/home/large/exactly-1mb.txt');
+  await openPath(page, '/home/large/exactly-20mb.bin');
   await expect(modal).toBeVisible();
   await page.keyboard.press('Escape');
   await expect(modal).toBeHidden();
   expect(mock.state.log.some((entry) => entry.api === 'SYNO.FileStation.Download')).toBe(false);
 
-  // Accepting downloads and shows the 1 MiB file.
-  await openPath(page, '/home/large/exactly-1mb.txt');
+  // Accepting downloads and shows the 20 MiB file.
+  await openPath(page, '/home/large/exactly-20mb.bin');
   await expect(modal).toBeVisible();
   await page.locator('#modal-action-open').click();
   await expect(modal).toBeHidden();
   await expect(page.locator('#editor-doc')).toBeVisible();
-  await expect(page.locator('#file-name')).toHaveText('exactly-1mb.txt');
-  await expect(page.locator('#file-size')).toHaveText('1.00 MB');
-  const oneMbLength = await page.locator('#editor-textarea').evaluate((el) => el.value.length);
-  expect(oneMbLength).toBe(1024 * 1024);
-  await expect(page.locator('#doc-status')).toHaveText('All changes saved');
+  await expect(page.locator('#file-name')).toHaveText('exactly-20mb.bin');
+  await expect(page.locator('#file-size')).toHaveText('20.0 MB');
+  await expect(page.locator('#binary-panel')).toBeVisible();
 
-  // One byte under 1 MiB opens directly with no confirmation.
-  await openPath(page, '/home/large/just-under-1mb.txt');
-  await expect(page.locator('#file-name')).toHaveText('just-under-1mb.txt');
+  // One byte under 20 MiB opens directly with no confirmation.
+  await openPath(page, '/home/large/just-under-20mb.bin');
+  await expect(page.locator('#file-name')).toHaveText('just-under-20mb.bin');
   await expect(modal).toBeHidden();
-  const underLength = await page.locator('#editor-textarea').evaluate((el) => el.value.length);
-  expect(underLength).toBe(1024 * 1024 - 1);
+  await expect(page.locator('#file-size')).toHaveText('20.0 MB');
   expect(mock.state.log.filter((entry) => entry.api === 'SYNO.FileStation.Upload')).toHaveLength(0);
 });
 
@@ -351,16 +348,16 @@ test('guards unsaved changes when switching files, reloading and leaving', async
   // Switching files with unsaved edits asks first; Cancel keeps the edits.
   await page.locator('.entry[data-name="README.md"]').click();
   await expect(modal).toBeVisible();
-  await expect(page.locator('#modal-title')).toHaveText('Discard unsaved changes?');
+  await expect(page.locator('#modal-title')).toHaveText('Unsaved changes');
   await expect(page.locator('#modal-body')).toContainText('.env');
   await expect(page.locator('#modal-body')).toContainText('README.md');
-  await expect(page.locator('#modal-action-cancel')).toBeFocused();
+  await expect(page.locator('#modal-action-save')).toBeFocused();
   await expect(page.locator('#app-shell')).toHaveAttribute('inert', '');
   // Focus stays inside the modal while it is open.
   await page.keyboard.press('Tab');
-  await expect(page.locator('#modal-action-discard')).toBeFocused();
-  await page.keyboard.press('Tab');
   await expect(page.locator('#modal-action-cancel')).toBeFocused();
+  await page.keyboard.press('Tab');
+  await expect(page.locator('#modal-action-discard')).toBeFocused();
   await page.locator('#modal-action-cancel').click();
   await expect(modal).toBeHidden();
   await expect(page.locator('#app-shell')).not.toHaveAttribute('inert', '');
@@ -420,6 +417,35 @@ test('guards unsaved changes when switching files, reloading and leaving', async
     return { dirtyPrevented, cleanPrevented: cleanEvent.defaultPrevented };
   });
   expect(unloadGuard).toEqual({ dirtyPrevented: true, cleanPrevented: false });
+});
+
+test('"Save & open" saves the open file before switching', async ({ page, mock }) => {
+  await launchApp(page, mock);
+  await page.locator('.entry[data-name="home"]').click();
+  await page.locator('.entry[data-name=".env"]').click();
+  await expectDoc(page, '.env');
+
+  const area = page.locator('#editor-textarea');
+  const modalTitle = page.locator('#modal-title');
+  await area.fill('SAVED=1\n');
+  await page.locator('.entry[data-name="README.md"]').click();
+  await page.locator('#modal-action-save').click();
+  await expectDoc(page, 'README.md');
+  await expect(page.locator('#doc-status')).toHaveText('All changes saved');
+  expect(mock.state.fs.get('/home/.env').content.toString('utf8')).toBe('SAVED=1\n');
+
+  // Cancelling a save conflict keeps the file open with its edits.
+  await area.fill('my readme\n');
+  await externalWrite(mock, '/home/README.md', 'changed by someone else\n');
+  await page.locator('.entry[data-name=".env"]').click();
+  await page.locator('#modal-action-save').click();
+  await expect(modalTitle).toHaveText('File changed on the NAS');
+  await page.locator('#modal-action-cancel').click();
+  await expect(page.locator('#modal-backdrop')).toBeHidden();
+  await expect(page.locator('#file-name')).toHaveText('README.md');
+  await expect(area).toHaveValue('my readme\n');
+  await expect(page.locator('#save-button')).toBeEnabled();
+  expect(mock.state.fs.get('/home/README.md').content.toString('utf8')).toBe('changed by someone else\n');
 });
 
 test('offers cancel, reload and overwrite when the file changed on the NAS', async ({ page, mock }) => {
